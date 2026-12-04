@@ -11,7 +11,8 @@ entity cpu_top is
         G_FULL_ISA    : boolean  := true;       -- true: ISA completa; false: apenas LDI e ADD
         G_MAX_LEN     : positive := 32;         -- Tamanho maximo da linha de comando
         G_EXEC_CYCLES : positive := 2;          -- Ciclos no estado EXECUTA do cpu_control
-        G_FLAGS_EN    : boolean  := true        -- true: inclui Z C N V nas respostas da ULA
+        G_FLAGS_EN    : boolean  := true;       -- true: inclui Z C N V nas respostas da ULA
+        G_ECHO_EN     : boolean  := true        -- true: ecoa caracteres digitados no terminal
     );
     port (
         clk   : in  std_logic;
@@ -186,14 +187,19 @@ begin
             resp_flags => resp_flags
         );
 
-    -- 7. Formatador de resposta ASCII
+    -- 7. Formatador de resposta ASCII (e echo de terminal)
     u_response_formatter : entity work.response_formatter
         generic map (
-            G_FLAGS_EN => G_FLAGS_EN
+            G_FLAGS_EN => G_FLAGS_EN,
+            G_ECHO_EN  => G_ECHO_EN
         )
         port map (
             clk             => clk,
             rst             => rst_s,
+            rx_data         => rx_data,
+            rx_valid        => rx_valid,
+            rx_error        => rx_error,
+            parser_block    => parser_block,
             resp_valid      => resp_valid,
             resp_err        => resp_err,
             resp_show_flags => resp_show_flags,
@@ -205,7 +211,7 @@ begin
             tx_valid        => tx_valid,
             format_done     => format_done
         );
-
+        
     -- 8. Transmissor UART
     u_uart_tx : entity work.uart_tx
         port map (

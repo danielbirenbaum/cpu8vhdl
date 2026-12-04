@@ -1,23 +1,14 @@
 -- =============================================================================
 -- response_formatter.vhd
--- Converte resultado e indice em ASCII, envia ERR e controla a sequencia TX.
---
--- Autor: Lucas Elbert
+-- Converte resultado e indice em ASCII, envia ERR, realiza echo em tempo real
+-- dos caracteres digitados no terminal e controla a sequencia TX.
 --
 -- Respostas (CR = 0x0D, LF = 0x0A):
+--   Echo caractere : <byte>                                       ( 1 byte)
+--   Echo Enter     : CR LF                                        ( 2 bytes)
 --   M1 / LDI / MOV : "Rn = HH" CR LF                              ( 9 bytes)
 --   M2 com flags   : "Rn = HH Z=z C=c N=n V=v" CR LF              (25 bytes)
 --   Erro           : "ERR" CR LF                                  ( 5 bytes)
---
--- Handshake com uart_tx (para cada byte):
---   ENVIA     : so com tx_busy = 0, pulsa tx_valid por 1 ciclo (tx_data estavel)
---   BUSY_UP   : espera tx_busy subir
---   BUSY_DOWN : espera tx_busy cair (fim do stop bit)
---   ultimo byte -> FIM: format_done = 1 por 1 ciclo -> ESPERA
---
--- Handshake com cpu_control:
---   aceita uma resposta quando resp_valid = 1, e so aceita outra depois que
---   resp_valid voltar a 0 (evita resposta duplicada).
 -- =============================================================================
 library ieee;
 use ieee.std_logic_1164.all;
@@ -26,11 +17,17 @@ use work.cpu_pkg.all;
 
 entity response_formatter is
   generic (
-    G_FLAGS_EN : boolean := true    -- false: nunca envia flags (marco M1)
+    G_FLAGS_EN : boolean := true;   -- false: nunca envia flags (marco M1)
+    G_ECHO_EN  : boolean := true    -- true: ecoa caracteres recebidos no RX
   );
   port (
     clk             : in  std_logic;
     rst             : in  std_logic;   -- reset sincrono, ativo em '1' (rst_s)
+    -- da uart_rx / cpu_control (para echo em tempo real)
+    rx_data         : in  byte_t    := (others => '0');
+    rx_valid        : in  std_logic := '0';
+    rx_error        : in  std_logic := '0';
+    parser_block    : in  std_logic := '0';
     -- do cpu_control
     resp_valid      : in  std_logic;
     resp_err        : in  std_logic;
@@ -53,20 +50,25 @@ architecture rtl of response_formatter is
   type state_t is (ST_ESPERA, ST_ENVIA, ST_BUSY_UP, ST_BUSY_DOWN, ST_FIM);
   signal state : state_t := ST_ESPERA;
 
-  constant LAST_ERR   : integer := 4;    -- "ERR" CR LF
-  constant LAST_BASIC : integer := 8;    -- "Rn = HH" CR LF
-  constant LAST_FLAGS : integer := 24;   -- "Rn = HH Z=z C=c N=n V=v" CR LF
+  constant LAST_ECHO_CH : integer := 0;    -- <byte>
+  constant LAST_ECHO_NL : integer := 1;    -- CR LF
+  constant LAST_ERR     : integer := 4;    -- "ERR" CR LF
+  constant LAST_BASIC   : integer := 8;    -- "Rn = HH" CR LF
+  constant LAST_FLAGS   : integer := 24;   -- "Rn = HH Z=z C=c N=n V=v" CR LF
 
-  signal k     : integer range 0 to LAST_FLAGS := 0;   -- contador de byte
-  signal last  : integer range 0 to LAST_FLAGS := 0;
-  signal armed : std_logic := '1';                     -- resp_valid ja voltou a 0
+  signal k       : integer range 0 to LAST_FLAGS := 0;
+  signal last    : integer range 0 to LAST_FLAGS := 0;
+  signal armed   : std_logic := '1';   -- resp_valid ja voltou a 0
+  signal is_echo : std_logic := '0';   -- '1' = enviando echo, '0' = resposta CPU
 
-  -- copia estavel da resposta
-  signal err_l   : std_logic := '0';
-  signal flags_l : std_logic := '0';
-  signal idx_l   : regidx_t := "000";
-  signal data_l  : byte_t   := x"00";
-  signal flg_l   : std_logic_vector(3 downto 0) := "0000";
+  -- copia estavel da resposta / echo
+  signal err_l     : std_logic := '0';
+  signal flags_l   : std_logic := '0';
+  signal idx_l     : regidx_t  := "000";
+  signal data_l    : byte_t    := x"00";
+  signal flg_l     : std_logic_vector(3 downto 0) := "0000";
+  signal echo_ch_l : byte_t    := x"00";
+  signal echo_nl_l : std_logic := '0'; -- '1' = ecoando nova linha (CR+LF)
 
   signal tx_valid_r : std_logic := '0';
   signal char       : byte_t;
@@ -74,7 +76,7 @@ architecture rtl of response_formatter is
 begin
 
   -- ---------------------------------------------------------------------------
-  -- FSM de envio
+  -- FSM de envio (compartilhada entre resposta da CPU e echo de terminal)
   -- ---------------------------------------------------------------------------
   process (clk)
   begin
@@ -82,15 +84,18 @@ begin
       tx_valid_r <= '0';
 
       if rst = '1' then
-        state   <= ST_ESPERA;
-        k       <= 0;
-        last    <= 0;
-        armed   <= '1';
-        err_l   <= '0';
-        flags_l <= '0';
-        idx_l   <= "000";
-        data_l  <= x"00";
-        flg_l   <= "0000";
+        state     <= ST_ESPERA;
+        k         <= 0;
+        last      <= 0;
+        armed     <= '1';
+        is_echo   <= '0';
+        err_l     <= '0';
+        flags_l   <= '0';
+        idx_l     <= "000";
+        data_l    <= x"00";
+        flg_l     <= "0000";
+        echo_ch_l <= x"00";
+        echo_nl_l <= '0';
       else
         if resp_valid = '0' then
           armed <= '1';
@@ -98,13 +103,15 @@ begin
 
         case state is
           when ST_ESPERA =>
+            -- 1. Prioridade para resposta oficial da CPU (comando concluido ou erro)
             if resp_valid = '1' and armed = '1' then
-              armed  <= '0';
-              err_l  <= resp_err;
-              idx_l  <= resp_idx;
-              data_l <= resp_data;
-              flg_l  <= resp_flags;
-              k      <= 0;
+              armed   <= '0';
+              is_echo <= '0';
+              err_l   <= resp_err;
+              idx_l   <= resp_idx;
+              data_l  <= resp_data;
+              flg_l   <= resp_flags;
+              k       <= 0;
               if resp_err = '1' then
                 flags_l <= '0';
                 last    <= LAST_ERR;
@@ -114,6 +121,20 @@ begin
               else
                 flags_l <= '0';
                 last    <= LAST_BASIC;
+              end if;
+              state <= ST_ENVIA;
+
+            -- 2. Echo em tempo real dos bytes validos digitados enquanto parser aceita entrada
+            elsif G_ECHO_EN and rx_valid = '1' and rx_error = '0' and parser_block = '0' then
+              is_echo <= '1';
+              k       <= 0;
+              if rx_data = ASCII_CR or rx_data = ASCII_LF then
+                echo_nl_l <= '1';
+                last      <= LAST_ECHO_NL;
+              else
+                echo_nl_l <= '0';
+                echo_ch_l <= rx_data;
+                last      <= LAST_ECHO_CH;
               end if;
               state <= ST_ENVIA;
             end if;
@@ -132,7 +153,13 @@ begin
           when ST_BUSY_DOWN =>
             if tx_busy = '0' then
               if k = last then
-                state <= ST_FIM;
+                if is_echo = '1' then
+                  -- Echo concluido: volta direto sem pulsar format_done
+                  is_echo <= '0';
+                  state   <= ST_ESPERA;
+                else
+                  state   <= ST_FIM;
+                end if;
               else
                 k     <= k + 1;
                 state <= ST_ENVIA;
@@ -147,12 +174,24 @@ begin
   end process;
 
   -- ---------------------------------------------------------------------------
-  -- MUX de caracteres: byte k da resposta
+  -- MUX de caracteres: byte k do echo ou da resposta
   -- ---------------------------------------------------------------------------
-  process (k, err_l, flags_l, idx_l, data_l, flg_l)
+  process (k, is_echo, echo_nl_l, echo_ch_l, err_l, flags_l, idx_l, data_l, flg_l)
   begin
     char <= ASCII_LF;
-    if err_l = '1' then
+
+    if is_echo = '1' then
+      if echo_nl_l = '1' then
+        if k = 0 then
+          char <= ASCII_CR;
+        else
+          char <= ASCII_LF;
+        end if;
+      else
+        char <= echo_ch_l;
+      end if;
+
+    elsif err_l = '1' then
       case k is
         when 0      => char <= to_byte('E');
         when 1      => char <= to_byte('R');
@@ -160,6 +199,7 @@ begin
         when 3      => char <= ASCII_CR;
         when others => char <= ASCII_LF;
       end case;
+
     else
       case k is
         when 0 => char <= to_byte('R');
